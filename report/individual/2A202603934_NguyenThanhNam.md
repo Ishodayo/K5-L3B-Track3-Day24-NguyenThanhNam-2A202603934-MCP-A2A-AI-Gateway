@@ -103,4 +103,18 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
 
 ## 6. Bonus (nếu làm)
 
-Đang làm sau phần bắt buộc; mục này sẽ được cập nhật khi xong.
+### Bài 1 · MCP Apps (`advanced/case_review/`)
+
+- **Server `case-review`** (`server.py`, dùng `mcp.server.apps.Apps` của gói `mcp` 2.3.0): `review_case(case_id)` gắn UI `ui://case-review/review.html` và trả `structuredContent` gồm kết luận, refund + `refund_lines`, `responsible_parties`, `data_conflicts`, timeline trace, và từng `evidence_ref` kèm agent đã `tool_result_consumed` nó (hoặc "không liên kết"). Tool còn trả `content` dạng text cho host không hỗ trợ Apps. `flag_case(case_id, reason_code)` chỉ cho UI gọi (`visibility=["app"]`), idempotent, ghi `review/flags.jsonl`, không sửa `outputs/`. Ngoài ra có `list_cases`, `list_flagged`. Server chỉ đọc `outputs/` và `traces/`, không gọi Evidence Gateway. `case_id` được kiểm bằng `CASE_ID_PATTERN` trước khi ghép đường dẫn, `reason_code` theo `^[A-Z][A-Z0-9_]{2,79}$`.
+- **UI** (`review.html`): HTML tự chứa, tự cài giao thức JSON-RPC qua `postMessage` (`ui/initialize` với `protocolVersion` 2026-01-26 → `ui/notifications/initialized` → nhận `tool-input` / `tool-result` → `tools/call` để gọi `flag_case` → `size-changed`). UI chỉ nhận message có `event.source === window.parent` và chỉ render bằng `textContent`.
+- **Test** (`advanced/tests/test_case_review.py`, client in-process `async with Client(server)`): 10 test đều pass. Các test kiểm metadata UI, MIME `text/html;profile=mcp-app`, phát hiện ref không liên kết (kể cả ref chỉ được dùng ở case khác), từ chối `../secrets`, `flag_case` gọi 2 lần chỉ ghi 1 dòng và không đổi file output.
+- **Demo**: không cài được `examples/basic-host` của repo ext-apps (môi trường không có npm/mạng tới registry), nên tôi viết một host tối giản `demo_host.py`. Host này nhúng UI trong iframe `sandbox="allow-scripts"`, trả lời `ui/initialize` và chuyển `tools/call` sang server. Trên dữ liệu của lần chạy `final`, tôi duyệt 3 case `L3A_MOCK_094`, `L3A_MOCK_007`, `L3A_MOCK_005` và đánh dấu `L3A_MOCK_005` với `RESPONSIBILITY_DOUBT` (case không chắc ở mục 3.3). Bấm lần 2 thì UI báo "Đã đánh dấu từ trước", và `review/flags.jsonl` chỉ có 1 dòng.
+- Ảnh: `advanced/case_review/screenshots/review_L3A_MOCK_094.png`, `review_L3A_MOCK_007.png`, `review_L3A_MOCK_005.png`, `flag_L3A_MOCK_005.png`.
+
+![Duyệt case L3A_MOCK_094](../../advanced/case_review/screenshots/review_L3A_MOCK_094.png)
+![Đánh dấu case L3A_MOCK_005](../../advanced/case_review/screenshots/flag_L3A_MOCK_005.png)
+
+Trả lời câu hỏi thảo luận:
+1. Tách server duyệt khỏi Evidence Gateway để kênh của người vận hành không có quyền tạo hay sửa evidence. Server duyệt chỉ đọc kết quả, nên lỗi hoặc thao tác ở UI không thể làm bẩn audit và provenance.
+2. Nên để người duyệt trước khi hoàn tiền khi confidence thấp (ví dụ < 0,7), khi có `data_conflicts`, khi số tiền lớn (ví dụ case 010: 1528,99 BRL), hoặc khi bên chịu trách nhiệm do tôi tự chọn chứ policy không nói (như 3.3).
+3. Không được đưa qua `postMessage`: `.env`, `MCP_API_KEY` hay mọi khoá, prompt/chain-of-thought, và dữ liệu cá nhân của khách ngoài phạm vi case (UI chỉ nhận id và mã quyết định).
