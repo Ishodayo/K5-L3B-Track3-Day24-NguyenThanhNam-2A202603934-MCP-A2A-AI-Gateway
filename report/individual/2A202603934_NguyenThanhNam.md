@@ -1,4 +1,4 @@
-# Báo cáo Day 24 · Track 3 · Nguyen Thanh Nam · 2A202603934
+# Báo cáo Day 24 · Track 3 · Nguyễn Thành Nam · 2A202603934
 
 Fork: https://github.com/Ishodayo/K5-L3B-Track3-Day24-NguyenThanhNam-2A202603934-MCP-A2A-AI-Gateway
 

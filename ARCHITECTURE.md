@@ -1,6 +1,6 @@
 # Architecture Record · Day 24 · Track 3
 
-Nguyen Thanh Nam · 2A202603934. Code: `src/student_agent/workflow.py`. Không dùng LLM: coordinator đọc lời khách bằng luật từ khoá (`complaint_hint`), mọi kết luận lấy từ evidence MCP.
+Nguyễn Thành Nam · 2A202603934. Code: `src/student_agent/workflow.py`. Không dùng LLM: coordinator đọc lời khách bằng luật từ khoá (`complaint_hint`), mọi kết luận lấy từ evidence MCP.
 
 ## 1. System overview
 
