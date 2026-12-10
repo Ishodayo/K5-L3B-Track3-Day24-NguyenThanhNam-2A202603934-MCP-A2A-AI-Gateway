@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>AG-UI · điều tra khiếu nại</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: #f2f4f7; color: #101828; }
+  header { background: #1a3355; color: #fff; padding: 10px 16px; display: flex; gap: 10px; align-items: center; }
+  header input, header button { font: inherit; padding: 4px 8px; }
+  main { display: grid; grid-template-columns: 3fr 2fr; gap: 12px; padding: 12px; height: calc(100vh - 52px); }
+  section { background: #fff; border: 1px solid #d0d5dd; border-radius: 8px; padding: 10px 12px; overflow: auto; }
+  h2 { font-size: 13px; text-transform: uppercase; color: #667085; margin: 4px 0 8px; letter-spacing: .04em; }
+  .row { display: flex; gap: 8px; padding: 3px 0; border-bottom: 1px solid #eaecf0; font-size: 13px; }
+  .row .k { min-width: 150px; color: #475467; font-family: ui-monospace, monospace; font-size: 12px; }
+  .tool { color: #2e548a; } .step { color: #6941c6; } .trace { color: #475467; }
+  .retry { background: #fffaeb; } .retry .k { color: #b54708; font-weight: 600; }
+  .err { color: #b42318; font-weight: 600; }
+  #status { font-weight: 600; }
+  #output .row .k { min-width: 120px; }
+  #chatlog { height: calc(100% - 80px); overflow: auto; }
+  .msg { margin: 6px 0; padding: 6px 10px; border-radius: 8px; max-width: 95%; }
+  .user { background: #e8f0fe; margin-left: auto; } .assistant { background: #f2f4f7; }
+  form { display: flex; gap: 6px; margin-top: 8px; } form input { flex: 1; font: inherit; padding: 6px; }
+</style>
+</head>
+<body>
+<header><b>AG-UI · Investigation</b>
+  <input id="caseId" value="L3A_MOCK_094" size="16" aria-label="case_id">
+  <button id="run">Điều tra</button>
+  <span>trạng thái: <span id="status">idle</span></span>
+  <span id="counts"></span>
+</header>
+<main>
+  <section>
+    <h2>Timeline điều tra</h2>
+    <div id="timeline"></div>
+  </section>
+  <section>
+    <h2>Kết quả (state.output)</h2>
+    <div id="output"></div>
+    <h2 style="margin-top:14px">Chat</h2>
+    <div id="chatlog"></div>
+    <form id="chat"><input id="question" placeholder="vd: hoàn bao nhiêu? ai chịu trách nhiệm? bằng chứng nào?"><button>Gửi</button></form>
+  </section>
+</main>
+<script>
+"use strict";
+const threadId = "thread_" + Math.random().toString(36).slice(2);
+let state = {};
+const toolRows = {};
+let toolCalls = 0, retried = 0;
+
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
+function addRow(kind, key, value, extra) {
+  const r = el("div", "row " + kind + (extra ? " " + extra : ""));
+  r.append(el("span", "k", key), el("span", "", value));
+  document.getElementById("timeline").appendChild(r);
+  r.scrollIntoView({ block: "nearest" });
+  return r;
+}
+
+// Minimal JSON Patch (RFC 6902) for the ops the backend sends: add / replace / remove.
+function applyPatch(doc, ops) {
+  for (const op of ops) {
+    const parts = op.path.split("/").slice(1).map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
+    const last = parts.pop();
+    let target = doc;
+    for (const p of parts) target = target[p];
+    if (op.op === "add" && Array.isArray(target)) {
+      last === "-" ? target.push(op.value) : target.splice(Number(last), 0, op.value);
+    } else if (op.op === "add" || op.op === "replace") {
+      target[last] = op.value;
+    } else if (op.op === "remove") {
+      Array.isArray(target) ? target.splice(Number(last), 1) : delete target[last];
+    }
+  }
+  return doc;
+}
+
+function renderOutput() {
+  const box = document.getElementById("output");
+  box.replaceChildren();
+  const o = state.output;
+  if (!o) { box.append(el("div", "", "(chưa có)")); return; }
+  const a = o.assessment, f = o.financial_resolution;
+  const rows = [
+    ["primary_issue", a.primary_issue], ["case_status", a.case_status], ["confidence", a.confidence],
+    ["hoàn (BRL)", f.recommended_refund_brl],
+    ["chịu trách nhiệm", o.root_cause_analysis.responsible_parties.map((p) => p.party_type + (p.party_id ? " " + p.party_id : "")).join(", ") || "-"],
+    ["data_conflicts", o.data_conflicts.length], ["evidence_refs", o.evidence_refs.length],
+  ];
+  for (const [k, v] of rows) { const r = el("div", "row"); r.append(el("span", "k", k), el("span", "", String(v))); box.append(r); }
+}
+
+function chat(role, text) {
+  const m = el("div", "msg " + role, text);
+  document.getElementById("chatlog").appendChild(m);
+  m.scrollIntoView({ block: "nearest" });
+  return m;
+}
+
+async function runAgent(userText, forwardedProps) {
+  const body = {
+    threadId, runId: "run_" + Date.now(), state: {}, tools: [], context: [],
+    forwardedProps: forwardedProps || {},
+    messages: [{ id: "u_" + Date.now(), role: "user", content: userText }],
+  };
+  const resp = await fetch("/agent", { method: "POST", headers: { "content-type": "application/json", accept: "text/event-stream" }, body: JSON.stringify(body) });
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const messages = {};
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf("\n\n")) >= 0) {
+      const chunk = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
+      const data = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
+      if (data) handle(JSON.parse(data), messages);
+    }
+  }
+}
+
+function handle(ev, messages) {
+  switch (ev.type) {
+    case "RUN_STARTED": break;
+    case "STATE_SNAPSHOT":
+      state = ev.snapshot; document.getElementById("timeline").replaceChildren(); toolCalls = retried = 0;
+      document.getElementById("status").textContent = state.status; renderOutput(); break;
+    case "STATE_DELTA":
+      applyPatch(state, ev.delta);
+      for (const op of ev.delta) {
+        if (op.path === "/timeline/-") {
+          const t = op.value;
+          addRow("trace", "trace", [t.actor, t.event_type, t.target || t.tool_name || "", t.decision_code || ""].filter(Boolean).join(" · "));
+        }
+      }
+      document.getElementById("status").textContent = state.status; renderOutput(); break;
+    case "STEP_STARTED": addRow("step", "STEP ▶", ev.stepName); break;
+    case "STEP_FINISHED": addRow("step", "STEP ■", ev.stepName); break;
+    case "TOOL_CALL_START": toolRows[ev.toolCallId] = addRow("tool", "TOOL " + ev.toolCallName, "…"); toolCalls++; break;
+    case "TOOL_CALL_ARGS": toolRows[ev.toolCallId].lastChild.textContent = ev.delta; break;
+    case "TOOL_CALL_END": break;
+    case "TOOL_CALL_RESULT": {
+      const r = JSON.parse(ev.content); const row = toolRows[ev.toolCallId];
+      const retries = (r.attempts || 1) - 1;
+      row.lastChild.textContent += r.ok ? "  → " + r.evidence_ref + " (" + r.domain + (r.found === false ? ", found=false" : "") + ")"
+                                         : "  → LỖI " + r.error_kind;
+      if (retries > 0) { row.classList.add("retry"); row.firstChild.textContent += "  ⟳ " + retries + " retry"; retried++; }
+      document.getElementById("counts").textContent = toolCalls + " tool call, " + retried + " có retry";
+      break;
+    }
+    case "TEXT_MESSAGE_START": messages[ev.messageId] = chat("assistant", ""); break;
+    case "TEXT_MESSAGE_CONTENT": messages[ev.messageId].textContent += ev.delta; break;
+    case "TEXT_MESSAGE_END": break;
+    case "RUN_FINISHED": break;
+    case "RUN_ERROR":
+      document.getElementById("status").textContent = "error"; addRow("err", "RUN_ERROR", ev.message, "err"); chat("assistant", ev.message); break;
+  }
+}
+
+let busy = false;
+async function exclusive(fn) {
+  if (busy) return;  // one run at a time, so two streams never interleave in the timeline
+  busy = true; document.getElementById("run").disabled = true;
+  try { await fn(); } finally { busy = false; document.getElementById("run").disabled = false; }
+}
+document.getElementById("run").onclick = () => exclusive(async () => {
+  const id = document.getElementById("caseId").value.trim();
+  document.getElementById("status").textContent = "starting";
+  chat("user", "Điều tra " + id);
+  await runAgent("Điều tra " + id, { case_id: id });
+});
+document.getElementById("chat").onsubmit = (e) => {
+  e.preventDefault();
+  const q = document.getElementById("question").value.trim(); if (!q) return;
+  document.getElementById("question").value = ""; chat("user", q); exclusive(() => runAgent(q));
+};
+const preset = new URLSearchParams(location.search).get("case");
+if (preset) document.getElementById("caseId").value = preset;
+</script>
+</body>
+</html>
