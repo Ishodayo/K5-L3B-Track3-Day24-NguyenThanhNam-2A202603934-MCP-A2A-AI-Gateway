@@ -1,26 +1,27 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .resilience import ResilientGateway
 from .trace import TraceWriter
 
+# Bước 1 (checkpoint 0:15-0:30): gọi thử 3 tool MCP cho L3A_MOCK_001 và in evidence ra
+# để hiểu envelope (evidence_ref, data, found, warnings). Sẽ thay bằng workflow thật ở Bước 2.
+PROBE_TOOLS = ("get_order", "get_payments", "get_shipment")
+
 
 async def solve_case(
     case: dict[str, Any], gateway: ResilientGateway, trace: TraceWriter
 ) -> dict[str, Any]:
-    """Implement the L3A coordinator and specialist-agent workflow here.
-
-    The starter kit intentionally does not generate a fallback answer: submitting an
-    invented answer or evidence reference would violate the evidence contract.
-
-    ``gateway`` is idempotent and retries transient failures (see resilience.py):
-    - ``await gateway.call(...)`` raises ``GatewayError`` when a source stays unreachable;
-      the CLI then writes an ``insufficient_evidence`` fallback for the case.
-    - ``await gateway.try_call(...)`` returns a ``ToolOutcome`` instead, so an agent can
-      degrade (e.g. ``needs_investigation``) while keeping the evidence it did receive.
-    An optional LLM goes through ``llm_gateway.build_llm_gateway_from_env()`` and must always
-    be given a rule-based ``fallback``.
-    """
-    del case, gateway, trace
+    """Implement the L3A coordinator and specialist-agent workflow here."""
+    del trace
+    cid = case["case_id"]
+    order_id = case["referenced_order_ids"][0] if case["referenced_order_ids"] else None
+    if cid == "L3A_MOCK_001" and order_id:
+        print(f"== {cid}: {case['customer_message']}")
+        for tool in PROBE_TOOLS:
+            evidence = await gateway.call(tool, case_id=cid, order_id=order_id)
+            print(f"-- {tool}")
+            print(json.dumps(evidence, indent=2, ensure_ascii=False))
     raise NotImplementedError("Implement the L3A multi-agent workflow in solve_case()")
