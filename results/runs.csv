@@ -6,3 +6,4 @@ at,note,solver,workflow_sha,cases,requests,server_calls,cache_hits,retries,failu
 2026-12-10T09:19:27Z,fault=0,workflow.solve_case,b74da22250a1,100,389,389,0,0,0,0
 2026-12-10T09:19:49Z,fault=0.05,workflow.solve_case,b74da22250a1,100,389,413,0,24,0,0
 2026-12-10T09:20:56Z,fault=0.2,workflow.solve_case,b74da22250a1,100,388,486,0,98,2,0
+2026-12-10T09:22:53Z,final,workflow.solve_case,b74da22250a1,100,389,389,0,0,0,0

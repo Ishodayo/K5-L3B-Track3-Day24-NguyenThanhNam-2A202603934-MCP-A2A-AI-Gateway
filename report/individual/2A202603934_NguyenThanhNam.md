@@ -67,17 +67,20 @@ Một kịch bản naive crash hoặc gọi trùng, và cơ chế nào trong `re
 
 Mỗi case: lời khách nói gì, agent nào gọi tool nào, `evidence_ref` nào, kết luận và confidence.
 
+Số liệu và ref lấy từ lần chạy `final` (`fault=0`).
+
 ### 3.1 Một case `insufficient_evidence`
 
-<điền case_id và phân tích>
+**`L3A_MOCK_007`**. Khách: "I paid for order 17730abf… and never heard back. What happened?". Lời khách không nói rõ vấn đề, coordinator đoán hướng `unknown` và vẫn giao order-agent trước. Order-agent gọi `get_order` → `data.found=false` kèm warning "entity not found in source system" (ref `ev_MOCK_7ZOTHmg-WLkxrZYHiAvG7K5WPC625-KZ`). Vì đơn không tồn tại trong hệ thống nên không có gì để kiểm thanh toán hay giao hàng, và agent không gọi thêm tool nào. Kết luận: `insufficient_evidence`, `needs_investigation`, confidence 0,3, hoàn 0 BRL, hành động `ESCALATE_TO_MANUAL_REVIEW`, trích đúng 1 ref vắng mặt ở trên. Verifier: `PASS`.
+Vì sao không phải `unsupported_claim`: `unsupported_claim` cần **có** evidence nói ngược lời khách (ví dụ đơn đã giao đúng hạn). Ở đây không có evidence nào về đơn, chỉ có bằng chứng là đơn không tồn tại, nên không thể nói khách sai, chỉ có thể nói chưa đủ căn cứ. Cả bộ case có 9 case kiểu này.
 
 ### 3.2 Một case có `data_conflicts`
 
-<điền case_id và phân tích>
+**`L3A_MOCK_094`**. Khách: "arrived 18 days late. I want compensation." Order-agent: `get_order` (`ev_MOCK_Uxwj0ZdeSOz25JU5VMwYcdoRNPKUkHWr`) cho `order_delivered_customer_date` = 2017-12-28 17:19, ngày hẹn 2017-12-13; `get_order_items` (`ev_MOCK_Nx3f_ORNON9PEZKqVOFJcHABb6cTTdVZ`) cho 1 item, `shipping_limit_date` 2017-11-30 13:16:46, `freight_value` 92,51. Shipment-agent: `get_shipment` (`ev_MOCK_QHa5jP7vN9TqD9z4tovD-JwughDeAZHQ`) cho `delivered_at` = **2017-12-29** 20:19, tức lệch 1 ngày so với order. Policy-agent hỏi `get_policy("data_sources")` (`ev_MOCK_wHTnYTcPJKwGQiAn4-H33sg_vSelUTzS`): carrier tracking thắng order record, nên dùng 2017-12-29 và ghi `data_conflicts` = `delivered_at`, nguồn `order.order_delivered_customer_date` / `shipment.delivered_at`, chọn `shipment.delivered_at`, `CARRIER_TRACKING_AUTHORITATIVE`. Trễ 16 ngày lịch (khách nói 18, không dùng số của khách). Lỗi do ai: bàn giao cho hãng lúc 2017-11-30 **21:52:37**, sau hạn 2017-11-30 **13:16:46** **cùng ngày nhưng muộn giờ**, nên là lỗi seller. `get_policy("late_delivery")` (`ev_MOCK_7ONJkePKnHIJPF0dK_U2e56gOGid9p8A`): hoàn toàn bộ phí ship. Kết luận: `late_delivery_seller`, `action_required`, confidence 0,9, hoàn **92,51 BRL** (dòng `LATE_DELIVERY_FREIGHT_REFUND`, entity là order), bên chịu trách nhiệm seller `7c67e144…`. Ở case này xung đột không đổi kết luận trễ/không trễ (cả hai ngày đều sau ngày hẹn), nhưng vẫn phải ghi lại nguồn đã chọn. Nếu chỉ so theo ngày bàn giao thì sẽ nhầm thành lỗi hãng vận chuyển.
 
 ### 3.3 Một case bạn làm sai hoặc không chắc
 
-<điền case_id, vì sao sai hoặc không chắc, sẽ sửa thế nào>
+**`L3A_MOCK_005`** (không chắc phần bên chịu trách nhiệm). Khách: "item out of stock and I was charged anyway." `get_order` (`ev_MOCK_m9Am4ZX0rt-W8ICxVoRnlG-AvsgYiDUW`): `order_status = unavailable`; `get_order_items` (`ev_MOCK_sRnztd3LZEEPseoVb2068nHMEj5RWPq2`): `items: []`; `get_payments` (`ev_MOCK_XaZUBGA0CjLncrzPF-tjptd4ehSWLDQH`): 1 capture 245,66 BRL; `get_policy("refund")` (`ev_MOCK_JYS4wFKF-1k2OiwT0nbw3TimS95tzCKp`): hoàn toàn bộ số đã capture. Kết luận: `unavailable_order_paid`, hoàn **245,66 BRL**, confidence 0,9. Phần mình chắc: loại vấn đề và số tiền (policy nói rõ). Phần mình **không chắc**: bên chịu trách nhiệm. Hết hàng thường là lỗi seller, nhưng `items` rỗng nên không có `seller_id`, và GUIDE dặn không đoán id để gọi `get_seller`. Mình chọn `platform` (sàn nhận tiền của đơn không bán được) thay vì `seller` với `party_id=null`, để không vi phạm bất biến "seller phải có trong `seller_ids`". Policy `refund` không nói ai chịu trách nhiệm, nên nếu đáp án là `seller` thì 9 case `unavailable_order_paid` sẽ mất điểm ở phần này. Cách sửa: hỏi coach, hoặc nếu có tool cho biết seller của listing hết hàng thì gọi tool đó thay vì đoán. Cùng mức không chắc: `payment_mismatch` mình gán `platform` và `canceled_order_paid` gán `platform`, vì policy chỉ nói số tiền, không nói bên chịu trách nhiệm.
 
 ## 4. Giới hạn
 
@@ -85,17 +88,19 @@ Bài là **mô phỏng**. Với mỗi phần, nêu một hệ quả cụ thể c
 
 | Phần mô phỏng | Hệ quả cho kết luận |
 |---|---|
-| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | <điền> |
-| Lời khiếu nại sinh từ mẫu câu | <điền> |
-| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | <điền> |
-| Chấm bằng scorer so với đáp án có sẵn | <điền> |
+| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | Refund, trừ trùng, thu thừa và xung đột nguồn là dữ liệu sinh, rất "sạch": mọi refund `pending` đều được hỏi trước `expected_by`, xung đột chỉ có ở trường `delivered_at` (6 case). Vì vậy nhánh `REFUND_PENDING_PAST_SLA` và xung đột ở trường khác chưa bao giờ được kiểm trên dữ liệu thật; độ chính xác của luật trên 100 case mô phỏng không nói được gì về dữ liệu vận hành thật. |
+| Lời khiếu nại sinh từ mẫu câu | Bộ luật từ khoá (`complaint_hint`) chỉ khớp khoảng 20 mẫu câu tiếng Anh có trong bộ case. Tin nhắn thật (tiếng Bồ Đào Nha, viết tắt, nhiều vấn đề trong một tin) sẽ rơi vào `unknown`. Hệ vẫn đỡ được một phần vì định tuyến dựa cả vào `order_status`, nhưng case "hỏi chung chung về đơn đã giao" sẽ bị đẩy sang shipment-agent theo mặc định. |
+| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | Lỗi 503 độc lập, đều theo từng lời gọi, không có độ trễ mạng thật, không có outage kéo dài. Số đo `fault=0.2`: 98 retry, 2 failure trên 388 request chỉ đúng với mô hình lỗi đó; với outage theo cụm (nhiều lời gọi liên tiếp cùng hỏng), retry 3 lần với backoff tối đa vài giây sẽ hỏng nhiều hơn hẳn mức F³ = 0,008. |
+| Chấm bằng scorer so với đáp án có sẵn | Mình không có đáp án, nên mọi nhận xét "đúng" ở báo cáo chỉ dựa vào policy và việc phân bố 11 loại ra đều (9 case/loại, `canceled_order_paid` 10). Các lựa chọn bên chịu trách nhiệm ở mục 3.3 có thể lệch với đáp án mà mình không đo được; điểm thật cũng không phản ánh đánh giá của nhân viên chăm sóc khách hàng. |
 
 ## 5. Ghi nhận hỗ trợ
 
 AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người đã trao đổi:
 
-<điền>
+- **AI**: Claude (Anthropic, qua Claude Code) hỗ trợ viết `workflow.py`, `ARCHITECTURE.md`, khung báo cáo này và chạy các lệnh `day24`. Mình làm theo từng checkpoint, sau mỗi bước đọc lại code, output và trace rồi mới đồng ý làm tiếp. Dự đoán ở mục 0 được commit trước khi chạy thí nghiệm.
+- **Tài liệu**: README, `docs/GUIDE.md`, `docs/mock-server.md`, `docs/resilience.md`, `RUBRIC.md`, `RULES.md`, schema trong `contracts/`, và nội dung `get_policy` của server.
+- **Người**: không trao đổi với bạn học về bài này.
 
 ## 6. Bonus (nếu làm)
 
-<điền: bài nào, thư mục `advanced/...`, cách chạy, ảnh chụp hoặc GIF, test>
+Đang làm sau phần bắt buộc; mục này sẽ được cập nhật khi xong.
