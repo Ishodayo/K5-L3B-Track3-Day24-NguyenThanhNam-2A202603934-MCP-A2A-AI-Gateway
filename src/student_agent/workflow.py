@@ -7,12 +7,16 @@ Agents (each one only calls the tools of its own domain):
 - coordinator    : reads the complaint, assigns tasks, assembles the output (no tool calls)
 - order-agent    : get_order, get_order_items
 - payment-agent  : get_payments
+- shipment-agent : get_shipment
+- refund-agent   : get_refunds
 - policy-agent   : get_policy(topic)
+- verifier       : no tool calls; cross-checks the draft output before it is final
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from . import OUTPUT_SCHEMA_VERSION
@@ -22,7 +26,10 @@ from .trace import TraceWriter
 COORDINATOR = "coordinator"
 ORDER_AGENT = "order-agent"
 PAYMENT_AGENT = "payment-agent"
+SHIPMENT_AGENT = "shipment-agent"
+REFUND_AGENT = "refund-agent"
 POLICY_AGENT = "policy-agent"
+VERIFIER = "verifier"
 
 HIGH_CONFIDENCE = 0.9
 LOW_CONFIDENCE = 0.3
@@ -51,6 +58,13 @@ def complaint_hint(message: str) -> str:
 
 def money(value: float) -> float:
     return round(float(value) + 0.0, 2)
+
+
+def parse_time(value: str | None) -> datetime | None:
+    """Server timestamps look like ``2018-07-31 15:02:00``; case inputs use ISO ``...Z``."""
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "").replace("T", " "))
 
 
 @dataclass
@@ -106,6 +120,7 @@ class Finding:
     actions: list[str] = field(default_factory=list)
     cite: list[str] = field(default_factory=list)  # evidence keys that support the conclusion
     payment_references: list[str] = field(default_factory=list)
+    shipment_ids: list[str] = field(default_factory=list)
     data_conflicts: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -127,6 +142,7 @@ async def order_agent(ctx: CaseContext, order_id: str) -> dict[str, Any] | None:
     summary = {
         "found": True,
         "status": order["data"].get("order_status"),
+        "record": order["data"],
         "items": items,
         "items_known": items_ev is not None,
         "goods_total": money(sum(i["price"] + i["freight_value"] for i in items)),
@@ -173,6 +189,44 @@ async def payment_agent(ctx: CaseContext, order_id: str, goods_total: float | No
         "duplicates": duplicates,
         "pattern": pattern,
     }
+
+
+async def shipment_agent(ctx: CaseContext, order_id: str) -> dict[str, Any] | None:
+    """Carrier view of the delivery: hand-over time, delivered date, carrier."""
+    ctx.assign(SHIPMENT_AGENT, "CHECK_SHIPMENT")
+    shipment = await ctx.fetch(SHIPMENT_AGENT, "get_shipment", order_id=order_id)
+    if shipment is None:
+        ctx.handoff(SHIPMENT_AGENT, "SHIPMENT_UNREACHABLE")
+        return None
+    data = shipment["data"]
+    code = "SHIPMENT_FOUND" if data.get("found", True) else "SHIPMENT_NOT_FOUND"
+    ctx.handoff(SHIPMENT_AGENT, code, [shipment["evidence_ref"]])
+    return data
+
+
+async def refund_agent(ctx: CaseContext, order_id: str) -> dict[str, Any] | None:
+    """Existing refunds of the order and where each one stands against its SLA."""
+    ctx.assign(REFUND_AGENT, "CHECK_REFUNDS")
+    refunds_ev = await ctx.fetch(REFUND_AGENT, "get_refunds", order_id=order_id)
+    if refunds_ev is None:
+        ctx.handoff(REFUND_AGENT, "REFUNDS_UNREACHABLE")
+        return None
+    refunds = refunds_ev["data"].get("refunds", [])
+    received = parse_time(ctx.case.get("received_at"))
+    failed = [r for r in refunds if r.get("status") == "failed"]
+    pending = [r for r in refunds if r.get("status") == "pending"]
+    within_sla = [r for r in pending
+                  if received is None or received <= parse_time(r.get("expected_by"))]
+    if failed:
+        code = "REFUND_FAILED"
+    elif within_sla:
+        code = "REFUND_PENDING_WITHIN_SLA"
+    elif pending:
+        code = "REFUND_PENDING_PAST_SLA"
+    else:
+        code = "NO_REFUND"
+    ctx.handoff(REFUND_AGENT, code, [refunds_ev["evidence_ref"]])
+    return {"code": code, "failed": failed, "pending": pending}
 
 
 async def policy_agent(ctx: CaseContext, topic: str) -> dict[str, Any] | None:
@@ -264,6 +318,153 @@ async def resolve_payment_issue(ctx: CaseContext, order_id: str, order: dict) ->
                    actions=["EXPLAIN_PAYMENT_TO_CUSTOMER"], cite=cite, payment_references=all_refs)
 
 
+async def resolve_refund_issue(ctx: CaseContext, order_id: str, refunds: dict) -> Finding:
+    """A refund already exists: pending inside the SLA, or failed at the payment provider."""
+    policy = await policy_agent(ctx, "refund_sla")
+    if policy is None:
+        return degraded("POLICY_UNAVAILABLE", ["get_order", "get_refunds"])
+    cite = ["get_order", "get_refunds", "policy:refund_sla"]
+    code = refunds["code"]
+    if code == "REFUND_FAILED":
+        lines = [{"reason_code": "REISSUE_FAILED_REFUND", "amount_brl": money(r["amount"]),
+                  "entity_id": r["refund_id"]} for r in refunds["failed"]]
+        return Finding("refund_failed", "action_required", HIGH_CONFIDENCE,
+                       "REFUND_FAILED_AT_PROVIDER",
+                       parties=[{"party_type": "payment_provider", "party_id": None}],
+                       refund_lines=lines, actions=["REISSUE_REFUND", "NOTIFY_CUSTOMER"],
+                       cite=cite,
+                       payment_references=sorted({r["payment_reference"] for r in refunds["failed"]
+                                                  if r.get("payment_reference")}))
+    if code == "REFUND_PENDING_WITHIN_SLA":
+        return Finding("refund_pending", "no_action", HIGH_CONFIDENCE, "REFUND_WITHIN_SLA",
+                       actions=["INFORM_CUSTOMER_EXPECTED_REFUND_DATE"], cite=cite,
+                       payment_references=sorted({r["payment_reference"] for r in refunds["pending"]
+                                                  if r.get("payment_reference")}))
+    # Pending past its expected date: the policy has no rule for it, so do not guess.
+    return degraded("REFUND_PENDING_PAST_SLA", cite)
+
+
+async def resolve_delivery_issue(ctx: CaseContext, order_id: str, order: dict,
+                                 hint: str) -> Finding:
+    """Late delivery (seller vs logistics), or a delivery claim the evidence contradicts."""
+    shipment = await shipment_agent(ctx, order_id)
+    if shipment is None:
+        return degraded("SHIPMENT_SOURCE_UNAVAILABLE", ["get_order"])
+    record = order["record"]
+    conflicts: list[dict[str, Any]] = []
+    cite = ["get_order", "get_shipment"]
+
+    order_delivered = parse_time(record.get("order_delivered_customer_date"))
+    carrier_delivered = parse_time(shipment.get("delivered_at"))
+    delivered = carrier_delivered or order_delivered
+    if (order_delivered and carrier_delivered
+            and order_delivered.date() != carrier_delivered.date()):
+        sources = await policy_agent(ctx, "data_sources")
+        if sources is None:
+            return degraded("DATA_SOURCE_POLICY_UNAVAILABLE", cite)
+        # Policy: carrier tracking (shipment) is authoritative over the order record.
+        delivered = carrier_delivered
+        conflicts.append({
+            "field": "delivered_at",
+            "sources": ["order.order_delivered_customer_date", "shipment.delivered_at"],
+            "selected_source": "shipment.delivered_at",
+            "resolution_code": "CARRIER_TRACKING_AUTHORITATIVE",
+        })
+        cite.append("policy:data_sources")
+
+    estimated = parse_time(shipment.get("estimated_delivery_date")
+                           or record.get("order_estimated_delivery_date"))
+    shipment_ids = [shipment["shipment_id"]] if shipment.get("shipment_id") else []
+    if delivered is None or estimated is None:
+        if hint == "not_received" and shipment.get("found", True) is False:
+            return degraded("NO_DELIVERY_RECORD", cite)
+        return degraded("DELIVERY_DATES_MISSING", cite)
+
+    policy = await policy_agent(ctx, "late_delivery")
+    if policy is None:
+        return degraded("POLICY_UNAVAILABLE", cite)
+    cite.append("policy:late_delivery")
+
+    # Late is decided on calendar days only.
+    if delivered.date() <= estimated.date():
+        return Finding("unsupported_claim", "no_action", HIGH_CONFIDENCE,
+                       "DELIVERED_ON_TIME" if hint != "not_received" else "DELIVERY_CONFIRMED",
+                       actions=["EXPLAIN_DELIVERY_RECORD_TO_CUSTOMER"], cite=cite,
+                       shipment_ids=shipment_ids, data_conflicts=conflicts)
+
+    cite.insert(1, "get_order_items")
+    handed = parse_time(shipment.get("handed_to_carrier_at")
+                        or record.get("order_delivered_carrier_date"))
+    limits = [parse_time(i.get("shipping_limit_date")) for i in order["items"]]
+    limits = [t for t in limits if t is not None]
+    if handed is None or not limits:
+        return degraded("HANDOVER_TIME_UNKNOWN", cite)
+    freight = order["freight_total"]
+    line = [{"reason_code": "LATE_DELIVERY_FREIGHT_REFUND", "amount_brl": freight,
+             "entity_id": order_id}]
+    # Hand-over is compared with date AND time against the latest shipping_limit_date.
+    if handed > max(limits):
+        parties = [{"party_type": "seller", "party_id": sid} for sid in order["seller_ids"]]
+        return Finding("late_delivery_seller", "action_required", HIGH_CONFIDENCE,
+                       "SELLER_LATE_HANDOVER", parties=parties, refund_lines=line,
+                       actions=["REFUND_FREIGHT", "NOTIFY_CUSTOMER"], cite=cite,
+                       shipment_ids=shipment_ids, data_conflicts=conflicts)
+    return Finding("late_delivery_logistics", "action_required", HIGH_CONFIDENCE,
+                   "CARRIER_LATE_DELIVERY",
+                   parties=[{"party_type": "logistics_provider",
+                             "party_id": shipment.get("carrier_id")}],
+                   refund_lines=line, actions=["REFUND_FREIGHT", "NOTIFY_CUSTOMER"], cite=cite,
+                   shipment_ids=shipment_ids, data_conflicts=conflicts)
+
+
+# --------------------------------------------------------------------------- verifier
+
+
+def verify(ctx: CaseContext, order_id: str | None, order: dict | None,
+           finding: Finding) -> tuple[Finding, str]:
+    """Cross-check the draft; on any failed invariant downgrade instead of patching it."""
+    problems: list[str] = []
+    lines = finding.refund_lines
+    total = money(sum(line["amount_brl"] for line in lines))
+    if any(line["amount_brl"] < 0 for line in lines):
+        problems.append("NEGATIVE_REFUND")
+    if finding.case_status == "no_action" and total > 0:
+        problems.append("NO_ACTION_WITH_REFUND")
+    if finding.case_status == "action_required" and not finding.actions:
+        problems.append("ACTION_REQUIRED_WITHOUT_ACTION")
+    if finding.case_status == "action_required" and lines and total <= 0:
+        problems.append("ZERO_REFUND_LINES")
+    missing = [key for key in finding.cite if key not in ctx.evidence]
+    if missing or not finding.cite and finding.primary_issue != "insufficient_evidence":
+        problems.append("CITED_EVIDENCE_MISSING")
+    if finding.primary_issue == "insufficient_evidence" and (total > 0
+                                                             or finding.confidence > 0.5):
+        problems.append("INSUFFICIENT_BUT_CONFIDENT")
+    if not 0 <= finding.confidence <= 1:
+        problems.append("CONFIDENCE_OUT_OF_RANGE")
+    # Every entity named in the output must come from the evidence of this case.
+    known_payments = {p["payment_reference"] for p in
+                      ctx.evidence.get("get_payments", {}).get("data", {}).get("payments", [])}
+    known_payments |= {r.get("payment_reference") for r in
+                       ctx.evidence.get("get_refunds", {}).get("data", {}).get("refunds", [])}
+    if any(ref not in known_payments for ref in finding.payment_references):
+        problems.append("UNKNOWN_PAYMENT_REFERENCE")
+    known_entities = known_payments | {order_id} | {
+        r.get("refund_id") for r in
+        ctx.evidence.get("get_refunds", {}).get("data", {}).get("refunds", [])}
+    if any(line["entity_id"] not in known_entities for line in lines):
+        problems.append("UNKNOWN_REFUND_ENTITY")
+    sellers = set(order["seller_ids"]) if order and order.get("found") else set()
+    if any(p["party_type"] == "seller" and p["party_id"] not in sellers
+           for p in finding.parties):
+        problems.append("SELLER_NOT_IN_EVIDENCE")
+
+    if not problems:
+        return finding, "PASS"
+    code = "DOWNGRADED_" + problems[0]
+    return degraded(code, [key for key in finding.cite if key in ctx.evidence]), code
+
+
 # --------------------------------------------------------------------------- assembly
 
 
@@ -287,7 +488,7 @@ def build_output(ctx: CaseContext, order_id: str | None, order: dict | None,
             "item_ids": [i["item_id"] for i in items],
             "seller_ids": order["seller_ids"] if found else [],
             "payment_references": finding.payment_references,
-            "shipment_ids": [],
+            "shipment_ids": finding.shipment_ids,
         },
         "root_cause_analysis": {
             "ranked_causes": [{"cause_code": finding.cause_code, "rank": 1}],
@@ -322,10 +523,27 @@ async def solve_case(
         finding = degraded("ORDER_SOURCE_UNAVAILABLE", [])
     elif not order["found"]:
         finding = degraded("ORDER_NOT_FOUND", ["get_order"])
-    elif hint in ("payment", "canceled", "unavailable") or order["status"] in ("canceled",
-                                                                               "unavailable"):
-        finding = await resolve_payment_issue(ctx, order_id, order)
     else:
-        # Shipment/refund agents come in the next checkpoint.
-        finding = degraded("NOT_YET_HANDLED", ["get_order"])
-    return build_output(ctx, order_id, order, finding)
+        finding = await route(ctx, order_id, order, hint)
+
+    finding, verdict = verify(ctx, order_id, order, finding)
+    output = build_output(ctx, order_id, order, finding)
+    trace.emit(case_id=ctx.case_id, event_type="verification_completed", actor=VERIFIER,
+               decision_code=verdict, evidence_refs=output["evidence_refs"][:20] or None)
+    return output
+
+
+async def route(ctx: CaseContext, order_id: str, order: dict, hint: str) -> Finding:
+    """Coordinator routing: the complaint hint plus the order status pick the specialists."""
+    status = order["status"]
+    if hint == "refund" or status == "canceled":
+        refunds = await refund_agent(ctx, order_id)
+        if refunds is None:
+            return degraded("REFUND_SOURCE_UNAVAILABLE", ["get_order"])
+        if refunds["code"] != "NO_REFUND":
+            return await resolve_refund_issue(ctx, order_id, refunds)
+    if hint in ("payment", "canceled", "unavailable") or status in ("canceled", "unavailable"):
+        return await resolve_payment_issue(ctx, order_id, order)
+    if hint in ("late", "not_received") or status == "delivered":
+        return await resolve_delivery_issue(ctx, order_id, order, hint)
+    return degraded("UNCLASSIFIED_COMPLAINT", ["get_order"])
